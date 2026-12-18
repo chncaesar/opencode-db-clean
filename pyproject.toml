@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ocdbc"
-version = "0.1.1"
+version = "0.2.0"
 description = "Safely analyze and vacuum OpenCode's SQLite database"
 readme = "README.md"
 license = "MIT"

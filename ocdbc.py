@@ -10,6 +10,8 @@ Usage:
   ocdbc --help           Show full help
 """
 
+from __future__ import annotations
+
 import argparse
 import datetime
 import os
@@ -20,6 +22,7 @@ import sqlite3
 import textwrap
 import threading
 import time
+from pathlib import Path
 
 DEFAULT_DB = os.path.expanduser("~/.local/share/opencode/opencode.db")
 
@@ -87,7 +90,7 @@ def auto_vacuum_label(mode: int) -> str:
 # ── Safety checks ────────────────────────────────────────────────────────────
 
 
-def check_db_locked(db_path: str) -> list[str]:
+def check_db_locked(db_path: str) -> list[str] | None:
     """Return list of PIDs holding *db_path* open, or [] if nobody has it.
 
     Uses ``fuser``.  Returns ``None`` when ``fuser`` is not available.
@@ -119,11 +122,34 @@ def _connect(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+# Keep session, message and part queries on the same generation. Upgraded
+# databases can retain the old tables even after a session is deleted in v2.
+_HISTORY = {
+    "1.x": {"session": "session", "message": "message", "part": "part"},
+    "2.x": {"session": "session_v2", "message": "session_message", "part": "session_part"},
+}
+_PAYLOADS = ("message", "part", "event")
+_COUNTS = ("session", "event_sequence", "project")
+_DATA_SIZE = "LENGTH(CAST(data AS BLOB))"
+
+
 def collect_stats(db_path: str) -> dict:
-    """Gather read-only statistics from the database."""
-    conn = _connect(db_path)
+    """Read one consistent snapshot, including committed WAL changes."""
+    conn = sqlite3.connect(Path(db_path).absolute().as_uri() + "?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
     try:
-        stats: dict = {"db_path": db_path, "file_size": os.path.getsize(db_path)}
+        conn.execute("BEGIN")
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )}
+        generation = "2.x" if _HISTORY["2.x"]["session"] in tables else "1.x"
+        history = _HISTORY[generation]
+        stats = {
+            "db_path": db_path,
+            "file_size": os.path.getsize(db_path),
+            "generation": generation,
+            "history": history,
+        }
 
         # PRAGMAs
         for pragma in ("page_size", "page_count", "freelist_count",
@@ -139,43 +165,34 @@ def collect_stats(db_path: str) -> dict:
         stats["live_bytes"] = (pc - fc) * ps
         stats["freelist_pct"] = (fc / pc * 100) if pc > 0 else 0.0
 
-        # Row counts
-        for table in ("message", "part", "event", "session", "project",
-                      "todo", "event_sequence", "workspace"):
+        for key in _COUNTS + _PAYLOADS + ("todo", "workspace"):
+            table = history.get(key, key)
+            if table not in tables:
+                if key in history:
+                    print(f"  warning: missing {generation} table '{table}'", file=sys.stderr)
+                continue
             try:
-                n = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-                stats[f"{table}_rows"] = n
-            except Exception:
-                stats[f"{table}_rows"] = 0
-                print(
-                    f"  {_c('yellow', 'warning')}: could not count rows in table '{table}'",
-                    file=sys.stderr,
-                )
-
-        # Data sizes for the big three
-        for table in ("message", "part", "event"):
-            try:
-                row = conn.execute(
-                    f"""SELECT COUNT(*)          AS cnt,
-                               AVG(LENGTH(data)) AS avg_len,
-                               MAX(LENGTH(data)) AS max_len,
-                               SUM(LENGTH(data)) AS total_len
-                        FROM {table}"""
-                ).fetchone()
-                stats[f"{table}_data_rows"] = row["cnt"]
-                stats[f"{table}_data_avg"] = row["avg_len"] or 0
-                stats[f"{table}_data_max"] = row["max_len"] or 0
-                stats[f"{table}_data_total"] = row["total_len"] or 0
-            except Exception:
-                print(
-                    f"  {_c('yellow', 'warning')}: could not read data stats for table '{table}'",
-                    file=sys.stderr,
-                )
+                if key in _PAYLOADS:
+                    # SQLite LENGTH(text) counts characters, not encoded bytes.
+                    row = conn.execute(
+                        f"""SELECT COUNT(*), SUM(size), MAX(size)
+                            FROM (SELECT {_DATA_SIZE} AS size FROM {table})"""
+                    ).fetchone()
+                    count, total, largest = row
+                    stats[f"{key}_data_rows"] = count
+                    stats[f"{key}_data_avg"] = (total or 0) // max(count, 1)
+                    stats[f"{key}_data_max"] = largest or 0
+                    stats[f"{key}_data_total"] = total or 0
+                else:
+                    count = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                stats[f"{key}_rows"] = count
+            except sqlite3.Error:
+                print(f"  warning: could not read '{table}' statistics", file=sys.stderr)
 
         # Session age
         try:
             buckets = conn.execute(
-                """SELECT CASE
+                f"""SELECT CASE
                      WHEN julianday('now') - julianday(datetime(time_created/1000, 'unixepoch')) < 7  THEN '0–7 days'
                      WHEN julianday('now') - julianday(datetime(time_created/1000, 'unixepoch')) < 30 THEN '7–30 days'
                      WHEN julianday('now') - julianday(datetime(time_created/1000, 'unixepoch')) < 60 THEN '30–60 days'
@@ -183,41 +200,46 @@ def collect_stats(db_path: str) -> dict:
                      ELSE '90+ days'
                    END AS bucket,
                    COUNT(*) AS n
-                FROM session
+                FROM {history['session']}
                 WHERE time_created IS NOT NULL
                 GROUP BY bucket
                 ORDER BY MIN(julianday('now') - julianday(datetime(time_created/1000, 'unixepoch')))"""
             ).fetchall()
             stats["session_age"] = [(r["bucket"], r["n"]) for r in buckets]
-        except Exception:
+        except sqlite3.Error:
+            print("  warning: session dates unavailable", file=sys.stderr)
             stats["session_age"] = []
 
         # Date range
         try:
             row = conn.execute(
-                """SELECT datetime(MIN(time_created)/1000, 'unixepoch') AS oldest,
+                f"""SELECT datetime(MIN(time_created)/1000, 'unixepoch') AS oldest,
                           datetime(MAX(time_created)/1000, 'unixepoch') AS newest
-                   FROM session WHERE time_created IS NOT NULL"""
+                   FROM {history['session']} WHERE time_created IS NOT NULL"""
             ).fetchone()
             stats["session_oldest"] = row["oldest"] or "?"
             stats["session_newest"] = row["newest"] or "?"
-        except Exception:
+        except sqlite3.Error:
             stats["session_oldest"] = "?"
             stats["session_newest"] = "?"
 
         # Top 5 largest messages
         try:
+            message = history["message"]
+            columns = {row["name"] for row in conn.execute(f"PRAGMA table_info({message})")}
+            created = "time_created" if "time_created" in columns else (
+                "CASE WHEN json_valid(data) THEN json_extract(data, '$.time.created') END"
+            )
             rows = conn.execute(
-                """SELECT id, session_id, LENGTH(data) AS len,
-                          datetime((json_extract(data, '$.time.created')/1000), 'unixepoch') AS created
-                   FROM message
-                   ORDER BY LENGTH(data) DESC
-                   LIMIT 5"""
+                f"""SELECT id, session_id, {_DATA_SIZE} AS size,
+                           datetime(({created})/1000, 'unixepoch') AS created
+                    FROM {message}
+                    ORDER BY size DESC, id
+                    LIMIT 5"""
             ).fetchall()
-            stats["largest_messages"] = [
-                (r["id"], r["session_id"], r["len"], r["created"]) for r in rows
-            ]
-        except Exception:
+            stats["largest_messages"] = [tuple(row) for row in rows]
+        except sqlite3.Error:
+            print("  warning: largest messages unavailable", file=sys.stderr)
             stats["largest_messages"] = []
 
         return stats
@@ -283,6 +305,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     print(_c("bold", "OpenCode Database Health Report"))
     print(_hr())
     print(f"  Path:          {s['db_path']}")
+    print(f"  History:       OpenCode {s['generation']} (including child sessions)")
     print(f"  File size:     {fmt_bytes(s['file_size'])}")
     print(f"  Page size:     {fmt_bytes(s['page_size'])}")
     print(f"  Page count:    {s['page_count']:,}")
@@ -315,28 +338,28 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     header = f"  {'Table':<18} {'Rows':>8}  {'Data size':>10}  {'Avg row':>10}  {'Max row':>10}"
     print(header)
     print(f"  {'─' * 18} {'─' * 8}  {'─' * 10}  {'─' * 10}  {'─' * 10}")
-    for table in ("message", "part", "event"):
-        rows = s.get(f"{table}_data_rows", 0)
-        total = s.get(f"{table}_data_total", 0)
-        avg = s.get(f"{table}_data_avg", 0)
-        mx = s.get(f"{table}_data_max", 0)
-        print(
-            f"  {table:<18} {rows:>8,}  {fmt_bytes(total):>10}  "
-            f"{fmt_bytes(avg):>10}  {fmt_bytes(mx):>10}"
-        )
-    for table in ("session", "event_sequence", "project"):
-        rows = s.get(f"{table}_rows", 0)
-        print(f"  {table:<18} {rows:>8,}")
+    for key in _PAYLOADS + _COUNTS:
+        table = s["history"].get(key, key)
+        rows = s.get(f"{key}_rows")
+        if rows is None:
+            if key in s["history"]:
+                print(f"  {table:<18} {'N/A':>8}")
+            continue
+        line = f"  {table:<18} {rows:>8,}"
+        if key in _PAYLOADS:
+            for metric in ("total", "avg", "max"):
+                line += f"  {fmt_bytes(s[f'{key}_data_{metric}']):>10}"
+        print(line)
     print()
 
     # Sessions
     print(_c("bold", "Sessions"))
     print(_hr())
-    print(f"  Total:         {s.get('session_rows', 0)}")
+    print(f"  Total:         {s.get('session_rows', 'N/A')}")
     print(f"  Oldest:        {s['session_oldest']}")
     print(f"  Newest:        {s['session_newest']}")
     if s["session_age"]:
-        print(f"  Age distribution:")
+        print("  Age distribution:")
         for bucket, count in s["session_age"]:
             bar = "█" * min(count, 60)
             print(f"    {bucket:<12} {count:>4}  {_c('dim', bar)}")
@@ -451,7 +474,7 @@ def cmd_vacuum(args: argparse.Namespace) -> None:
     if not args.no_backup:
         ts = datetime.datetime.now().strftime("%Y-%m-%dT%H%M%S")
         backup_path = f"{db_path}.backup.{ts}"
-        _info(f"Creating backup …")
+        _info("Creating backup …")
         _info(f"  {backup_path}")
         try:
             shutil.copy2(db_path, backup_path)
@@ -487,13 +510,15 @@ def cmd_vacuum(args: argparse.Namespace) -> None:
             conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
         except sqlite3.Error as exc:
             _fail(f"Failed to set auto_vacuum: {exc}")
-        mode = conn.execute("PRAGMA auto_vacuum").fetchone()[0]
-        _ok(f"auto_vacuum set to {auto_vacuum_label(mode)}")
-
         # 6b. VACUUM
         _info("Running VACUUM (may take 30–90 seconds) …")
         _vacuum_with_progress(conn, db_path)
         _ok("VACUUM complete")
+        # Switching from NONE takes effect only after the rebuild.
+        mode = conn.execute("PRAGMA auto_vacuum").fetchone()[0]
+        if mode != 2:
+            _fail(f"Could not enable incremental vacuum (mode: {auto_vacuum_label(mode)})")
+        _ok(f"auto_vacuum set to {auto_vacuum_label(mode)}")
 
         # 6c. Re-enable WAL (VACUUM resets journal_mode to delete)
         _info("Re-enabling WAL journal mode …")

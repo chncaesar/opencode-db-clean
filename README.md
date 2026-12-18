@@ -47,7 +47,11 @@ Requires Python 3.8+ (stdlib only, zero pip dependencies).
 ocdbc analyze
 ```
 
-Shows: DB size, live data vs freelist, table sizes, session age distribution, and the 5 largest messages.
+The report shows database size, used and free pages, session ages, and the five largest message records.
+
+The **History** line identifies the OpenCode storage layout. On an upgraded database, the report uses 2.x history exclusively, even when the old tables remain. A database with only the 1.x layout still uses the original history. Missing history tables are marked `N/A`. Session totals include child sessions across all projects. Dates use UTC.
+
+Message and part sizes count encoded payload bytes. Message counts include system and activity records. Storage estimates cover the entire database, including indexes and any retained legacy data.
 
 Run this first. If the freelist percentage is small, there may be nothing worth cleaning.
 
@@ -63,9 +67,9 @@ The vacuum command performs these steps in order:
 2. **WAL checkpoint** — flush write-ahead log into the main DB
 3. **Integrity check** — abort if database is corrupt
 4. **Backup** — timestamped copy, then verify backup integrity
-5. **Enable `auto_vacuum = INCREMENTAL`** — prevent future freelist bloat
-6. **VACUUM** — rebuild the database with progress indication
-7. **Re-enable WAL** — `VACUUM` resets journal mode; restore it
+5. **Request incremental vacuum** — allow future incremental space reclamation
+6. **VACUUM** — rebuild the database and verify the new setting
+7. **WAL** — ensure write-ahead logging is enabled
 8. **Final integrity check** — verify the result
 
 ```bash
@@ -141,8 +145,8 @@ $ ocdbc vacuum
   ✓ Integrity check passed
   ✓ Backup created (1.3 GB)
   ✓ Backup integrity verified
-  ✓ auto_vacuum set to INCREMENTAL
   ✓ VACUUM complete
+  ✓ auto_vacuum set to INCREMENTAL
   ✓ journal_mode = wal
   ✓ Integrity check passed
 
@@ -155,6 +159,10 @@ Results
   Backup:   /home/zjc/.local/share/opencode/opencode.db.backup.2026-07-22T...
   (Keep it until you verify OpenCode works correctly)
 ```
+
+## Local tests
+
+Run `python3 -m unittest discover -v` from the checkout. The tests use temporary synthetic databases and require no local OpenCode installation.
 
 ## Related
 
